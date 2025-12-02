@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jit_dt"
+version = "0.1.0"
+description = "Just-in-time Digital Twin imagery sampler"
+readme = "README.md"
+requires-python = ">=3.8"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "requests",
+    "xarray",
+    "pyproj",
+    "netCDF4",
+    "platformdirs"
+]
+
+[project.optional-dependencies]
+grib = ["pygrib"]
+
+[project.urls]
+"Homepage" = "https://github.com/yourusername/jit_dt"

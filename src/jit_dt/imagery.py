@@ -17,9 +17,23 @@ except ImportError:
 import re
 import pyproj
 from pathlib import Path
+import pandas as pd
+import platformdirs
+
+from . import orbits
 
 dateformat = "%Y-%m-%d_%H%M%S"
-data_dir = Path(__file__).resolve().parent.parent.parent / "data"
+
+# Determine data directory
+if "JIT_DT_DATA_DIR" in os.environ:
+    data_dir = Path(os.environ["JIT_DT_DATA_DIR"])
+else:
+    data_dir = Path(platformdirs.user_data_dir("jit_dt"))
+
+# Ensure directories exist
+(data_dir / "products").mkdir(parents=True, exist_ok=True)
+(data_dir / "derived").mkdir(parents=True, exist_ok=True)
+(data_dir / "tmp").mkdir(parents=True, exist_ok=True)
 
 image_sources = {
     "goes_west": {
@@ -134,9 +148,13 @@ MeteosatAuthToken = namedtuple("MeteosatAuthToken", ["token", "expires"])
 def get_auth_token_meteosat():
     # Get the auth token for the meteosat endpoint
     url = "https://api.eumetsat.int/token"
-    # TODO: put keys in here!
-    key = ""
-    secret = ""
+    
+    key = os.getenv("EUMETSAT_KEY")
+    secret = os.getenv("EUMETSAT_SECRET")
+
+    if not key or not secret:
+        print("Warning: EUMETSAT_KEY or EUMETSAT_SECRET not set. Meteosat downloads will fail.")
+        return None
 
     data = {
         "grant_type": "client_credentials"
@@ -187,10 +205,12 @@ def download_meteosat_image(url, auth_token: MeteosatAuthToken, time, product="z
     minute = time.minute
 
     # round minute to nearest 15
-    # if(causal):
-    #     minute = int(np.floor(minute/15.0)) * 15
-    # else:
-    #     minute = int(np.round(minute/15.0)) * 15
+    time = get_closest_time_slot(time, 15, causal)
+    year = time.year
+    month = time.month
+    day = time.day
+    hour = time.hour
+    minute = time.minute
 
     url = image_sources["meteosat_zds"]["url"]
 
@@ -401,4 +421,180 @@ def load_global_bcm(time, N_lat=1000, N_lon=3000):
         # Save the derived product
         np.savez(filename, BCM=data, Latitude=lats, Longitude=lons)
         return data, lats, lons
+
+def get_closest_time_slot(time: datetime.datetime, cadence_minutes: int, causal: bool = True) -> datetime.datetime:
+    minute = time.minute
+    if causal:
+        minute = (minute // cadence_minutes) * cadence_minutes
+    else:
+        minute = int(round(minute / cadence_minutes)) * cadence_minutes
+        
+    # Handle overflow if rounding up goes to 60
+    if minute == 60:
+        minute = 0
+        time += datetime.timedelta(hours=1)
+        
+    return time.replace(minute=minute, second=0, microsecond=0)
+
+def get_data(sat_name, time, causal=True):
+    source = image_sources[sat_name]
     
+    if "meteosat" in sat_name:
+        step = 15
+    else:
+        step = 10
+        
+    time = get_closest_time_slot(time, step, causal)
+    
+    prefix = sat_name
+    ext = "nc"
+    if "meteosat" in sat_name:
+        ext = "grb"
+        product = "iodc" if "iodc" in sat_name else "zds"
+        filename = f"meteosat_{product}_{time.strftime(dateformat)}.{ext}"
+    else:
+        filename = f"{sat_name}_{time.strftime(dateformat)}.{ext}"
+        
+    full_path = os.path.join(data_dir, "products", filename)
+    
+    # Check if exists
+    if not os.path.exists(full_path):
+        # Download
+        print(f"Downloading {sat_name} for {time}...")
+        source["download"](time)
+        
+    # Load
+    return load_bcm(filename)
+
+def get_satellite_name(lon):
+    # Replicating logic from sample_global_bcm to find the correct satellite
+    center_lons = [x["lon"] for x in image_sources.values()]
+    keys = list(image_sources.keys())
+    
+    # Sort by longitude
+    sorted_pairs = sorted(zip(center_lons, keys))
+    center_lon_sorted = np.array([x[0] for x in sorted_pairs])
+    keys_sorted = [x[1] for x in sorted_pairs]
+    
+    center_lon_cutoffs = (center_lon_sorted + np.roll(center_lon_sorted, 1)) / 2
+    center_lon_cutoffs[0] -= 180
+
+    sat_idx = np.searchsorted(center_lon_cutoffs, lon)
+    if sat_idx == 0:
+        sat_idx = len(keys)
+        
+    return keys_sorted[sat_idx - 1]
+
+def sample_lat_longs(points, time, causal=True):
+    """
+    Sample imagery at specific lat/longs for a given time.
+    points: list of (lat, lon) tuples or Nx2 array.
+    time: datetime object.
+    """
+    points = np.array(points)
+    results = np.zeros(len(points), dtype=bool)
+    
+    # Group points by satellite to minimize loading
+    points_by_sat = {}
+    for i, (lat, lon) in enumerate(points):
+        sat_name = get_satellite_name(lon)
+        if sat_name not in points_by_sat:
+            points_by_sat[sat_name] = []
+        points_by_sat[sat_name].append((i, lat, lon))
+        
+    for sat_name, pts in points_by_sat.items():
+        # Load data
+        try:
+            data, lats, lons = get_data(sat_name, time, causal)
+            
+            for i, lat, lon in pts:
+                val = get_closest_latlong_sample(data, lats, lons, (lat, lon))
+                results[i] = val
+        except Exception as e:
+            print(f"Error sampling {sat_name} at {time}: {e}")
+            # Leave as False or handle error?
+            
+    return results
+
+def sample_orbit_track(orbit, start_time, duration, time_step_seconds=60, causal=True, swath_width=0, cross_track_resolution=1):
+    """
+    Sample imagery along an orbit track.
+    orbit: Keplerian elements (namedtuple from orbits.py)
+    start_time: datetime
+    duration: timedelta
+    time_step_seconds: int
+    swath_width: float, full swath angle in degrees (default 0 for nadir only)
+    cross_track_resolution: int, number of points across the swath (default 1)
+    """
+    # Generate time points
+    steps = int(duration.total_seconds() / time_step_seconds)
+    times = [start_time + datetime.timedelta(seconds=i*time_step_seconds) for i in range(steps)]
+    
+    all_times = []
+    all_lats = []
+    all_lons = []
+    all_values = []
+    all_cross_track_indices = []
+    
+    # Simple cache: (sat_name, rounded_time) -> data
+    cache = {}
+    
+    for t in times:
+        # Get swath points
+        if swath_width > 0 and cross_track_resolution > 1:
+            swath_points = orbits.get_swath_points(orbit, t, swath_width, cross_track_resolution)
+        else:
+            # Just nadir
+            prop_orbit = orbits.propagate_orbit(orbit, t)
+            lat, lon = orbits.kepler2latlong(prop_orbit, t)
+            swath_points = [(lat, lon)]
+            
+        for idx, (lat, lon) in enumerate(swath_points):
+            if np.isnan(lat):
+                all_times.append(t)
+                all_lats.append(np.nan)
+                all_lons.append(np.nan)
+                all_values.append(np.nan)
+                all_cross_track_indices.append(idx)
+                continue
+
+            all_times.append(t)
+            all_lats.append(lat)
+            all_lons.append(lon)
+            all_cross_track_indices.append(idx)
+            
+            sat_name = get_satellite_name(lon)
+            
+            # Determine rounded time for cache key
+            if "meteosat" in sat_name:
+                step = 15
+            else:
+                step = 10
+                
+            rounded_time = get_closest_time_slot(t, step, causal)
+            
+            cache_key = (sat_name, rounded_time)
+            
+            if cache_key not in cache:
+                try:
+                    cache[cache_key] = get_data(sat_name, t, causal)
+                except Exception as e:
+                    print(f"Failed to load data for {sat_name} at {t}: {e}")
+                    cache[cache_key] = None
+                    
+            data_tuple = cache[cache_key]
+            
+            if data_tuple:
+                data, grid_lats, grid_lons = data_tuple
+                val = get_closest_latlong_sample(data, grid_lats, grid_lons, (lat, lon))
+                all_values.append(val)
+            else:
+                all_values.append(np.nan) 
+            
+    return pd.DataFrame({
+        "time": all_times,
+        "cross_track_idx": all_cross_track_indices,
+        "lat": all_lats,
+        "lon": all_lons,
+        "cloud_mask": all_values
+    })

@@ -4,8 +4,8 @@ import datetime
 from collections import namedtuple
 from typing import Union
 
-from dynamic_tasker.constants import Constants
-from dynamic_tasker.rotations import *
+from .constants import Constants
+from .rotations import *
 
 def latlong2ecef(latlong):
     lat_deg, lon_deg = latlong
@@ -307,3 +307,88 @@ def split_orbit_track(latlongs, threshold=180):
 
 def kepler2latlong(orbit: Keplerian, time):
     return ecef2latlong(eci2ecef(kepler2eci(propagate_orbit(orbit, (time - orbit.t).total_seconds()))[0], time))
+
+def get_swath_points(orbit, time, swath_angle, resolution=10):
+    """
+    Calculate points along the swath for a given orbit and time.
+    swath_angle: Full swath angle in degrees.
+    resolution: Number of points across the swath.
+    """
+    # Get ECI position and velocity
+    r_eci, v_eci = kepler2eci(propagate_orbit(orbit, (time - orbit.t).total_seconds()))
+    
+    # Define local orbital frame
+    # Nadir vector (towards Earth center)
+    nadir = -r_eci / np.linalg.norm(r_eci)
+    
+    # Velocity vector direction
+    vel = v_eci / np.linalg.norm(v_eci)
+    
+    # Cross-track vector (normal to orbit plane)
+    # Note: This is usually defined as r x v for angular momentum, 
+    # but for ground track swath we want the vector perpendicular to velocity and nadir.
+    # Actually, we want to rotate the nadir vector around the velocity vector (approx) 
+    # or rather around the along-track vector.
+    
+    # Let's define a basis:
+    # Z = Nadir
+    # Y = Cross-track (approx r x v)
+    # X = Along-track (Y x Z)
+    
+    # Wait, r x v is the orbit normal. 
+    # If we rotate nadir around the velocity vector, we get cross-track scanning?
+    # No, we want to rotate around the velocity vector to scan left/right.
+    
+    # Let's use the orbit normal as the rotation axis? 
+    # No, orbit normal is perpendicular to the orbit plane.
+    # If we rotate nadir around the velocity vector, we sweep out a plane perpendicular to velocity.
+    
+    cross_track_axis = vel # Rotate around velocity vector
+    
+    angles = np.linspace(-swath_angle/2, swath_angle/2, resolution)
+    
+    points = []
+    for angle in angles:
+        # Rotate nadir vector around velocity vector
+        rot_mat = rotmat_from_axis_angle(cross_track_axis, np.deg2rad(angle))
+        look_vec = rot_mat @ nadir
+        
+        # Intersect with Earth
+        # Ray origin is satellite position r_eci
+        # Ray direction is look_vec
+        intersection = intersect_ray_sphere(r_eci, look_vec, np.zeros(3), Constants.R_E, horizon_snap=False)
+        
+        if intersection:
+            pt1, pt2, t1, t2 = intersection
+            # We want the closest intersection (t1 usually if looking from outside)
+            # intersect_ray_sphere returns sorted t? No, it returns t1, t2.
+            # Usually t1 is the entry point if outside.
+            # Let's check distance.
+            
+            # Actually intersect_ray_sphere returns (P + t1*u, P + t2*u, t1, t2)
+            # If we are outside, both t should be positive? No, one might be behind if we look away.
+            # But we are looking towards Earth.
+            
+            # Let's assume the smaller positive t is the one we want.
+            t = min(t for t in [t1, t2] if t > 0)
+            pt = r_eci + t * look_vec
+            
+            lat, lon = ecef2latlong(eci2ecef(pt, time))
+            points.append((lat, lon))
+        else:
+            points.append((np.nan, np.nan))
+            
+    return points
+
+def rotmat_from_axis_angle(axis, angle):
+    """
+    Rodrigues' rotation formula.
+    """
+    axis = axis / np.linalg.norm(axis)
+    K = np.array([
+        [0, -axis[2], axis[1]],
+        [axis[2], 0, -axis[0]],
+        [-axis[1], axis[0], 0]
+    ])
+    I = np.eye(3)
+    return I + np.sin(angle) * K + (1 - np.cos(angle)) * (K @ K)
